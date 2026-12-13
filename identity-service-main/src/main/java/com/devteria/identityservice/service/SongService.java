@@ -5,6 +5,7 @@ import com.cloudinary.utils.ObjectUtils;
 import com.devteria.identityservice.dto.request.SongCreationRequest;
 import com.devteria.identityservice.dto.request.SongUpdateRequest;
 import com.devteria.identityservice.dto.response.PageResponse;
+import com.devteria.identityservice.dto.response.SongAuditSnapshotDto;
 import com.devteria.identityservice.dto.response.SongResponse;
 import com.devteria.identityservice.entity.*;
 import com.devteria.identityservice.enums.SongType;
@@ -55,8 +56,10 @@ public class SongService {
     private final GenreRepository genreRepository;
     private final com.devteria.identityservice.repository.UserInteractionRepository userInteractionRepository;
     private final AiSongEnrichmentService aiSongEnrichmentService;
+    private final AdminAuditService adminAuditService;
 
-    public SongService(SongRepository songRepository, YearService yearService, Cloudinary cloudinary, FavoriteRepository favoriteRepository, UserRepository userRepository, DownloadedSongRepository downloadedSongRepository, GenreRepository genreRepository, com.devteria.identityservice.repository.UserInteractionRepository userInteractionRepository, AiSongEnrichmentService aiSongEnrichmentService) {
+    public SongService(SongRepository songRepository, YearService yearService, Cloudinary cloudinary, FavoriteRepository favoriteRepository, UserRepository userRepository, DownloadedSongRepository downloadedSongRepository, GenreRepository genreRepository, com.devteria.identityservice.repository.UserInteractionRepository userInteractionRepository, AiSongEnrichmentService aiSongEnrichmentService, AdminAuditService adminAuditService) {
+        this.adminAuditService = adminAuditService;
         this.songRepository = songRepository;
         this.yearService = yearService;
         this.cloudinary = cloudinary;
@@ -385,5 +388,40 @@ public class SongService {
 
     public SongResponse enrichSongMetadata(String songId, boolean overwrite) {
         return aiSongEnrichmentService.enrichSongMetadata(songId, overwrite);
+    }
+
+    public com.devteria.identityservice.dto.response.SongMetadataSuggestionResponse suggestNewSongMetadata(String input, String artistHint) {
+        return aiSongEnrichmentService.suggestForNewSong(input, artistHint);
+    }
+
+    @Transactional(readOnly = true)
+    public PageResponse<SongResponse> getTrashSongs(int page, int size) {
+        Pageable pageable = PageRequest.of(page > 0 ? page - 1 : 0, size);
+        Page<Song> trashPage = songRepository.findTrashSongs(pageable);
+
+        List<SongResponse> dtoList = trashPage.getContent().stream()
+                .map(SongService::toSongResponse)
+                .collect(Collectors.toList());
+
+        return new PageResponse<>(
+                trashPage.getNumber() + 1,
+                trashPage.getTotalPages(),
+                trashPage.getSize(),
+                trashPage.getTotalElements(),
+                dtoList
+        );
+    }
+
+    @Transactional
+    public void restoreSong(String songId, String currentAdmin) {
+        int restored = songRepository.restoreSongById(songId);
+        if (restored == 0) {
+            throw new AppException(ErrorCode.SONG_NOT_EXISTED);
+        }
+        Song restoredSong = songRepository.findById(songId).orElse(null);
+        if (restoredSong != null && adminAuditService != null) {
+            SongAuditSnapshotDto after = SongAuditSnapshotDto.fromEntity(restoredSong);
+            adminAuditService.logSuccess(currentAdmin, "RESTORE_SONG", songId, null, after);
+        }
     }
 }

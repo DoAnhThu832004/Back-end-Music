@@ -1,5 +1,6 @@
 package com.devteria.identityservice.entity;
 
+import com.devteria.identityservice.util.VietnameseStringUtils;
 import jakarta.persistence.*;
 import org.hibernate.annotations.Formula;
 
@@ -12,6 +13,8 @@ public class Artist extends AbstractAuditEntity {
     @GeneratedValue(strategy = GenerationType.UUID)
     private String id;
     private String name;
+    @Column(name = "name_normalized")
+    private String nameNormalized;
     private String description;
     private String imageUrlAr;
     @ManyToMany(mappedBy = "artist")
@@ -56,6 +59,28 @@ public class Artist extends AbstractAuditEntity {
 
     public void setName(String name) {
         this.name = name;
+    }
+
+    public String getNameNormalized() {
+        return nameNormalized;
+    }
+
+    public void setNameNormalized(String nameNormalized) {
+        this.nameNormalized = nameNormalized;
+    }
+
+    @PrePersist
+    @Override
+    protected void onPrePersist() {
+        super.onPrePersist();
+        this.nameNormalized = VietnameseStringUtils.normalizeVietnamese(this.name);
+    }
+
+    @PreUpdate
+    @Override
+    protected void onPreUpdate() {
+        super.onPreUpdate();
+        this.nameNormalized = VietnameseStringUtils.normalizeVietnamese(this.name);
     }
 
     public String getDescription() {

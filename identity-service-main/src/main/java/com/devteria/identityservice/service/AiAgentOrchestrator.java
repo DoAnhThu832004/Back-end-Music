@@ -4,46 +4,62 @@ import com.devteria.identityservice.configuration.AiRouterProperties;
 import com.devteria.identityservice.dto.response.PlayerActionDto;
 import com.devteria.identityservice.dto.response.PlaylistProposalDto;
 import com.devteria.identityservice.dto.response.SongCardDto;
+import com.devteria.identityservice.enums.AgentStopReason;
 import com.devteria.identityservice.enums.AiPersona;
 import com.devteria.identityservice.enums.MessageStatus;
 import com.devteria.identityservice.enums.ModelTier;
 import com.devteria.identityservice.enums.SafetyBlockCategory;
 import com.devteria.identityservice.exception.FirstTokenTimeoutException;
 import com.devteria.identityservice.exception.UpstreamAiException;
+import com.devteria.identityservice.util.GeminiSseParser;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
  * Bộ điều phối Multi-Step Agent Loop cho Gemini Function Calling (Lớp 7 - Stage 2).
- * - Quản lý tối đa MAX_TOOL_ITERATIONS = 3 vòng lặp công cụ.
- * - Tích hợp ModelRouterService & Resilience4j Circuit Breaker (geminiCriticRouter).
- * - Permit Lifecycle & First-Token Watchdog 8000ms.
- * - Chặn tuyệt đối Fallback khi executedToolsCount > 0 (tránh lặp tool).
- * - Phân loại ngoại lệ theo nguồn: ClientAbortException vs Upstream errors.
+ * - Gọi Gemini bằng streamGenerateContent (SSE thật): chữ được đẩy xuống client ngay khi Gemini sinh ra.
+ * - Tối đa MAX_TOOL_ITERATIONS vòng; vòng cuối bỏ tools để buộc model trả lời.
+ * - Chặn gọi lặp cùng tool + cùng tham số (REPEATED_TOOL_CALL).
+ * - Mọi lượt kết thúc đều có AgentStopReason (lưu DB, gửi client, metric ai.agent.stop).
+ * - Tracing qua Micrometer Observation: ai.agent.turn > ai.llm.call / ai.tool.call (thuộc tính gen_ai.*).
+ * - Model Routing + Resilience4j Circuit Breaker + First-Token Watchdog.
+ * - Chỉ fallback khi chưa có tool side-effect và chưa đẩy chữ nào xuống client.
  */
 @Service
 @Slf4j
 public class AiAgentOrchestrator {
 
     public static final int MAX_TOOL_ITERATIONS = 3;
+    /** Một cặp (tool, tham số) chỉ được thực thi tối đa bấy nhiêu lần trong một lượt. */
+    public static final int MAX_IDENTICAL_TOOL_CALLS = 1;
+    static final String EMPTY_TEXT_WITH_RESULTS = "Mình tìm được mấy bài này cho bạn nè 🎵";
+    private static final int MAX_TRACE_ATTRIBUTE_CHARS = 300;
+    private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
 
     private final RestClient geminiRestClient;
     private final RestClient geminiStreamRestClient;
@@ -58,6 +74,7 @@ public class AiAgentOrchestrator {
     private final MeterRegistry meterRegistry;
     private final CanCacheEvaluator canCacheEvaluator;
     private final TelemetryService telemetryService;
+    private final ObservationRegistry observationRegistry;
 
     @Value("${gemini.api-key:}")
     private String apiKey;
@@ -77,8 +94,27 @@ public class AiAgentOrchestrator {
             boolean usedTrendingSongsTool,
             boolean wasFallbackTriggered,
             boolean degradedByBreaker,
-            String actualModelUsed
+            String actualModelUsed,
+            AgentStopReason stopReason
     ) {
+        public AgentTurnResult(
+                String fullText,
+                int totalTokens,
+                MessageStatus status,
+                List<SongCardDto> suggestedSongs,
+                PlayerActionDto playerAction,
+                PlaylistProposalDto playlistProposal,
+                String errorMessage,
+                boolean usedPersonalTool,
+                boolean usedTrendingSongsTool,
+                boolean wasFallbackTriggered,
+                boolean degradedByBreaker,
+                String actualModelUsed
+        ) {
+            this(fullText, totalTokens, status, suggestedSongs, playerAction, playlistProposal, errorMessage,
+                    usedPersonalTool, usedTrendingSongsTool, wasFallbackTriggered, degradedByBreaker, actualModelUsed, null);
+        }
+
         public AgentTurnResult(
                 String fullText,
                 int totalTokens,
@@ -105,6 +141,11 @@ public class AiAgentOrchestrator {
                 String actualModelUsed
         ) {
             this(fullText, totalTokens, status, suggestedSongs, playerAction, playlistProposal, errorMessage, usedPersonalTool, false, wasFallbackTriggered, degradedByBreaker, actualModelUsed);
+        }
+
+        public AgentTurnResult withStopReason(AgentStopReason reason) {
+            return new AgentTurnResult(fullText, totalTokens, status, suggestedSongs, playerAction, playlistProposal, errorMessage,
+                    usedPersonalTool, usedTrendingSongsTool, wasFallbackTriggered, degradedByBreaker, actualModelUsed, reason);
         }
 
         public static AgentTurnResult forCacheHit(String text, List<SongCardDto> songs) {
@@ -195,7 +236,7 @@ public class AiAgentOrchestrator {
             ModelRouterService modelRouterService,
             AiRouterProperties routerProperties,
             CircuitBreakerRegistry circuitBreakerRegistry,
-            @Autowired(required = false) MeterRegistry meterRegistry) {
+            MeterRegistry meterRegistry) {
         this(
                 geminiRestClient,
                 geminiStreamRestClient,
@@ -213,6 +254,25 @@ public class AiAgentOrchestrator {
         );
     }
 
+    public AiAgentOrchestrator(
+            RestClient geminiRestClient,
+            RestClient geminiStreamRestClient,
+            ObjectMapper objectMapper,
+            GeminiToolDeclarationFactory toolDeclarationFactory,
+            MusicToolExecutor musicToolExecutor,
+            ExecutorService aiStreamingExecutor,
+            Semaphore aiStreamingSemaphore,
+            ModelRouterService modelRouterService,
+            AiRouterProperties routerProperties,
+            CircuitBreakerRegistry circuitBreakerRegistry,
+            MeterRegistry meterRegistry,
+            CanCacheEvaluator canCacheEvaluator,
+            TelemetryService telemetryService) {
+        this(geminiRestClient, geminiStreamRestClient, objectMapper, toolDeclarationFactory, musicToolExecutor,
+                aiStreamingExecutor, aiStreamingSemaphore, modelRouterService, routerProperties, circuitBreakerRegistry,
+                meterRegistry, canCacheEvaluator, telemetryService, null);
+    }
+
     @Autowired
     public AiAgentOrchestrator(
             @Qualifier("geminiRestClient") RestClient geminiRestClient,
@@ -227,7 +287,8 @@ public class AiAgentOrchestrator {
             CircuitBreakerRegistry circuitBreakerRegistry,
             @Autowired(required = false) MeterRegistry meterRegistry,
             @Autowired(required = false) CanCacheEvaluator canCacheEvaluator,
-            @Autowired(required = false) TelemetryService telemetryService) {
+            @Autowired(required = false) TelemetryService telemetryService,
+            @Autowired(required = false) ObservationRegistry observationRegistry) {
         this.geminiRestClient = geminiRestClient;
         this.geminiStreamRestClient = geminiStreamRestClient != null ? geminiStreamRestClient : geminiRestClient;
         this.objectMapper = objectMapper;
@@ -241,6 +302,7 @@ public class AiAgentOrchestrator {
         this.meterRegistry = meterRegistry;
         this.canCacheEvaluator = canCacheEvaluator != null ? canCacheEvaluator : new CanCacheEvaluator();
         this.telemetryService = telemetryService != null ? telemetryService : new TelemetryService(meterRegistry);
+        this.observationRegistry = observationRegistry != null ? observationRegistry : ObservationRegistry.NOOP;
     }
 
     /**
@@ -284,6 +346,15 @@ public class AiAgentOrchestrator {
             boolean acquired = false;
             ScheduledExecutorService heartbeatScheduler = null;
             AtomicBoolean isFinished = new AtomicBoolean(false);
+            AgentStopReason stopReason = null;
+
+            Observation turnObservation = Observation.createNotStarted("ai.agent.turn", observationRegistry)
+                    .contextualName("agent turn")
+                    .lowCardinalityKeyValue("gen_ai.system", "gemini")
+                    .lowCardinalityKeyValue("ai.persona", currentPersona != null ? currentPersona.name() : "NONE")
+                    .highCardinalityKeyValue("ai.prompt.length", String.valueOf(userRawPrompt != null ? userRawPrompt.length() : 0))
+                    .start();
+            Observation.Scope turnScope = turnObservation.openScope();
 
             // 0. Đánh giá khả năng Cache & Ghi nhận Telemetry (Bước đệm Giai đoạn 3)
             CacheEvaluationResult cacheEvalResult = null;
@@ -306,7 +377,6 @@ public class AiAgentOrchestrator {
             boolean usedPersonalTool = false;
             boolean usedTrendingSongsTool = false;
             boolean hasSideEffectToolExecuted = false;
-            int executedToolsCount = 0;
 
             // 2. Quản lý Permit cho Reasoning Tier
             CircuitBreaker circuitBreaker = circuitBreakerRegistry.circuitBreaker(ModelRouterService.CIRCUIT_BREAKER_INSTANCE);
@@ -330,17 +400,21 @@ public class AiAgentOrchestrator {
             List<SongCardDto> suggestedSongsList = new ArrayList<>();
             PlayerActionDto resolvedPlayerAction = null;
             PlaylistProposalDto resolvedPlaylistProposal = null;
+            Map<String, Integer> toolCallCounts = new HashMap<>();
+            boolean repeatDetected = false;
+            boolean forceFinalAnswer = false;
 
             StringBuilder fullTextBuilder = new StringBuilder();
-            AtomicInteger totalTokensHolder = new AtomicInteger(0);
+            int totalTokens = 0;
 
             try {
                 acquired = aiStreamingSemaphore.tryAcquire(5, TimeUnit.SECONDS);
                 if (!acquired) {
-                    log.warn("[Agent Orchestrator] Đạt giới hạn 50 luồng đồng thời. Từ chối.");
+                    log.warn("[Agent Orchestrator] Đạt giới hạn luồng đồng thời. Từ chối.");
+                    stopReason = AgentStopReason.SERVER_BUSY;
                     sendErrorPacket(emitter, "AI_SERVER_BUSY");
                     if (onCompleteCallback != null) {
-                        onCompleteCallback.accept(AgentTurnResult.failed("AI_SERVER_BUSY"));
+                        onCompleteCallback.accept(AgentTurnResult.failed("AI_SERVER_BUSY").withStopReason(stopReason));
                     }
                     emitter.complete();
                     return;
@@ -361,11 +435,12 @@ public class AiAgentOrchestrator {
                 List<Map<String, Object>> tools = toolDeclarationFactory.buildToolDeclarations();
 
                 int currentIteration = 0;
-                boolean shouldContinueLoop = true;
 
-                while (shouldContinueLoop && currentIteration < MAX_TOOL_ITERATIONS) {
+                while (stopReason == null && currentIteration < MAX_TOOL_ITERATIONS) {
                     currentIteration++;
-                    log.info("[Agent Orchestrator] Bắt đầu Iteration {}/{}, Model={}", currentIteration, MAX_TOOL_ITERATIONS, currentTargetModel);
+                    boolean toolsOffered = currentIteration < MAX_TOOL_ITERATIONS && !forceFinalAnswer;
+                    log.info("[Agent Orchestrator] Bắt đầu Iteration {}/{}, Model={}, toolsOffered={}",
+                            currentIteration, MAX_TOOL_ITERATIONS, currentTargetModel, toolsOffered);
 
                     Map<String, Object> requestPayload = new LinkedHashMap<>();
                     if (systemInstruction != null && !systemInstruction.isBlank()) {
@@ -374,8 +449,7 @@ public class AiAgentOrchestrator {
                         ));
                     }
                     requestPayload.put("contents", contents);
-
-                    if (currentIteration < MAX_TOOL_ITERATIONS) {
+                    if (toolsOffered) {
                         requestPayload.put("tools", tools);
                     }
 
@@ -385,26 +459,14 @@ public class AiAgentOrchestrator {
                     requestPayload.put("generationConfig", generationConfig);
 
                     String requestJson = objectMapper.writeValueAsString(requestPayload);
-                    String endpoint = "/models/" + currentTargetModel + ":generateContent";
+                    boolean needsSeparator = fullTextBuilder.length() > 0;
 
-                    String responseJson;
-                    long callStartNs = System.nanoTime();
+                    LlmStream llm = new LlmStream(needsSeparator);
                     try {
-                        responseJson = callWithWatchdog(endpoint, requestJson, routerProperties.getFirstTokenTimeoutMs());
-                        long callDurationNs = System.nanoTime() - callStartNs;
-                        if (meterRegistry != null) {
-                            meterRegistry.timer("ai.latency.ttft", "model", currentTargetModel).record(callDurationNs, TimeUnit.NANOSECONDS);
-                        }
+                        streamLlmCall(currentTargetModel, requestJson, llm, emitter, turnObservation, currentIteration);
                     } catch (Exception callEx) {
                         log.error("[Agent Orchestrator] Lỗi khi gọi Gemini (Model={}): {}", currentTargetModel, callEx.getMessage());
-
-                        if (meterRegistry != null && callEx.getMessage() != null) {
-                            if (callEx.getMessage().contains("400")) {
-                                meterRegistry.counter("ai.gemini.client.errors", "status", "400").increment();
-                            } else if (callEx.getMessage().contains("403")) {
-                                meterRegistry.counter("ai.gemini.client.errors", "status", "403").increment();
-                            }
-                        }
+                        countClientErrors(callEx);
 
                         // Phân biệt lỗi Client Abort
                         if (isClientAbort(callEx)) {
@@ -425,8 +487,11 @@ public class AiAgentOrchestrator {
                             resultRecorded.set(true);
                         }
 
-                        // Fallback logic: Cho phép fallback khi chưa có công cụ side-effect (player/playlist) nào thực thi
-                        if (!hasSideEffectToolExecuted && !wasFallbackTriggered && routingDecision.tier() == ModelTier.REASONING_TIER) {
+                        // Chỉ fallback khi: chưa chạy tool side-effect, chưa đẩy chữ nào xuống client (tránh lặp chữ),
+                        // chưa fallback lần nào và đang ở Reasoning Tier.
+                        boolean noTextSentYet = fullTextBuilder.length() == 0 && !llm.emittedText;
+                        if (!hasSideEffectToolExecuted && noTextSentYet && !wasFallbackTriggered
+                                && routingDecision.tier() == ModelTier.REASONING_TIER) {
                             log.warn("[Agent Orchestrator] Kích hoạt Fallback từ {} sang {}", currentTargetModel, routerProperties.getFastTierModel());
                             wasFallbackTriggered = true;
                             String fromModel = currentTargetModel;
@@ -434,15 +499,15 @@ public class AiAgentOrchestrator {
                             if (meterRegistry != null) {
                                 meterRegistry.counter("ai.router.fallbacks", "from", fromModel, "to", currentTargetModel).increment();
                             }
-                            // Thử lại với fastTierModel
-                            endpoint = "/models/" + currentTargetModel + ":generateContent";
-                            responseJson = callWithWatchdog(endpoint, requestJson, routerProperties.getFirstTokenTimeoutMs());
+                            llm = new LlmStream(false);
+                            streamLlmCall(currentTargetModel, requestJson, llm, emitter, turnObservation, currentIteration);
                         } else {
                             if (hasSideEffectToolExecuted) {
                                 log.error("[Agent Orchestrator] Công cụ side-effect (player/playlist) đã thực thi, CẤM fallback sang mô hình khác. Dừng an toàn với AI_SERVER_BUSY.");
+                                stopReason = AgentStopReason.SERVER_BUSY;
                                 sendErrorPacket(emitter, "AI_SERVER_BUSY");
                                 if (onCompleteCallback != null) {
-                                    onCompleteCallback.accept(AgentTurnResult.failed("AI_SERVER_BUSY"));
+                                    onCompleteCallback.accept(AgentTurnResult.failed("AI_SERVER_BUSY").withStopReason(stopReason));
                                 }
                                 return;
                             }
@@ -450,107 +515,78 @@ public class AiAgentOrchestrator {
                         }
                     }
 
-                    if (responseJson == null || responseJson.isBlank()) {
-                        log.warn("[Agent Orchestrator] Gemini phản hồi rỗng tại iteration {}", currentIteration);
-                        break;
-                    }
+                    // Cộng dồn token của MỌI lần gọi trong lượt (mỗi vòng lặp là một request tính tiền riêng)
+                    totalTokens += llm.totalTokens;
+                    fullTextBuilder.append(llm.text);
 
-                    JsonNode root = objectMapper.readTree(responseJson);
+                    boolean safetyBlocked = recordSafetySignals(llm);
 
-                    // Ghi nhận Safety Blocks từ PromptFeedback (nếu có)
-                    JsonNode promptFeedback = root.path("promptFeedback");
-                    if (!promptFeedback.isMissingNode() && promptFeedback.has("blockReason")) {
-                        String blockReason = promptFeedback.path("blockReason").asText();
-                        Optional<SafetyBlockCategory> categoryOpt = SafetyBlockCategory.fromPromptBlockReason(blockReason);
-                        categoryOpt.ifPresent(category -> {
-                            if (meterRegistry != null) {
-                                meterRegistry.counter("ai.gemini.safety.blocks", "category", category.name()).increment();
-                            }
-                        });
-                    }
-
-                    // Đọc token usage
-                    JsonNode usageNode = root.path("usageMetadata");
-                    if (!usageNode.isMissingNode() && usageNode.has("totalTokenCount")) {
-                        totalTokensHolder.set(usageNode.path("totalTokenCount").asInt());
-                    }
-
-                    JsonNode candidates = root.path("candidates");
-                    if (candidates.isMissingNode() || !candidates.isArray() || candidates.isEmpty()) {
-                        log.warn("[Agent Orchestrator] Không có candidate nào trong phản hồi Gemini");
-                        break;
-                    }
-
-                    // Ghi nhận Safety Blocks từ Candidate finishReason (nếu có)
-                    String finishReason = candidates.get(0).path("finishReason").asText(null);
-                    if (finishReason != null) {
-                        Optional<SafetyBlockCategory> candidateCategoryOpt = SafetyBlockCategory.fromCandidateFinishReason(finishReason);
-                        candidateCategoryOpt.ifPresent(category -> {
-                            if (meterRegistry != null) {
-                                meterRegistry.counter("ai.gemini.safety.blocks", "category", category.name()).increment();
-                            }
-                        });
-                    }
-
-                    JsonNode contentNode = candidates.get(0).path("content");
-                    JsonNode partsNode = contentNode.path("parts");
-
-                    // 2. Kiểm tra xem có functionCall trong parts hay không
-                    List<JsonNode> functionCallParts = new ArrayList<>();
-                    StringBuilder textPartsBuilder = new StringBuilder();
-
-                    if (partsNode.isArray()) {
-                        for (JsonNode part : partsNode) {
-                            if (part.has("functionCall")) {
-                                functionCallParts.add(part.get("functionCall"));
-                            } else if (part.has("text")) {
-                                textPartsBuilder.append(part.get("text").asText(""));
-                            }
+                    if (llm.functionCalls.isEmpty()) {
+                        if (llm.text.isEmpty()) {
+                            stopReason = safetyBlocked ? AgentStopReason.SAFETY_BLOCKED : AgentStopReason.EMPTY_RESPONSE;
+                        } else if (repeatDetected) {
+                            stopReason = AgentStopReason.REPEATED_TOOL_CALL;
+                        } else if (!toolsOffered && currentIteration >= MAX_TOOL_ITERATIONS) {
+                            stopReason = AgentStopReason.MAX_ITERATIONS;
+                        } else {
+                            stopReason = AgentStopReason.FINAL_ANSWER;
                         }
+                        continue;
                     }
 
-                    if (functionCallParts.isEmpty()) {
-                        // Không có Function Call -> Gemini đã sinh câu trả lời văn bản cuối cùng!
-                        shouldContinueLoop = false;
-                        String finalText = textPartsBuilder.toString();
-                        fullTextBuilder.append(finalText);
+                    // 3. Có một hoặc nhiều Function Calls (song song)
+                    log.info("[Agent Orchestrator] Nhận được {} function call(s) từ Gemini", llm.functionCalls.size());
 
-                        // Phát các text chunks xuống SSE cho client
-                        emitTextChunks(emitter, finalText);
+                    Map<String, Object> modelTurnBlock = new LinkedHashMap<>();
+                    modelTurnBlock.put("role", "model");
+                    modelTurnBlock.put("parts", llm.modelParts);
+                    contents.add(modelTurnBlock);
 
-                    } else {
-                        // 3. Có một hoặc nhiều Function Calls (song song)
-                        log.info("[Agent Orchestrator] Nhận được {} function call(s) từ Gemini", functionCallParts.size());
+                    // 4. Thực thi từng Function Call và thu thập Function Responses
+                    List<Map<String, Object>> functionResponseParts = new ArrayList<>();
 
-                        Map<String, Object> modelTurnBlock = new LinkedHashMap<>();
-                        modelTurnBlock.put("role", "model");
+                    for (JsonNode fc : llm.functionCalls) {
+                        String toolName = fc.path("name").asText("");
+                        Map<String, Object> args = fc.path("args").isObject()
+                                ? objectMapper.convertValue(fc.path("args"), MAP_TYPE)
+                                : new HashMap<>();
+                        String argsJson = canonicalJson(args);
 
-                        List<Map<String, Object>> modelPartsList = objectMapper.convertValue(
-                                partsNode,
-                                new TypeReference<List<Map<String, Object>>>() {}
-                        );
-                        modelTurnBlock.put("parts", modelPartsList);
-                        contents.add(modelTurnBlock);
-
-                        // 4. Thực thi từng Function Call và thu thập Function Responses
-                        List<Map<String, Object>> functionResponseParts = new ArrayList<>();
-
-                        for (JsonNode fc : functionCallParts) {
-                            executedToolsCount++;
-                            String toolName = fc.path("name").asText("");
-                            JsonNode argsNode = fc.path("args");
-                            @SuppressWarnings("unchecked")
-                            Map<String, Object> args = objectMapper.convertValue(argsNode, Map.class);
+                        Observation toolObservation = Observation.createNotStarted("ai.tool.call", observationRegistry)
+                                .parentObservation(turnObservation)
+                                .contextualName("execute_tool " + toolName)
+                                .lowCardinalityKeyValue("gen_ai.operation.name", "execute_tool")
+                                .lowCardinalityKeyValue("gen_ai.tool.name", toolName)
+                                .highCardinalityKeyValue("gen_ai.tool.call.arguments", truncate(argsJson))
+                                .start();
+                        try {
+                            // Chặn gọi lặp: cùng tool + cùng tham số trong cùng một lượt
+                            int callCount = toolCallCounts.merge(toolName + "|" + argsJson, 1, Integer::sum);
+                            if (callCount > MAX_IDENTICAL_TOOL_CALLS) {
+                                repeatDetected = true;
+                                forceFinalAnswer = true;
+                                log.warn("[Agent Orchestrator] Model gọi lặp tool '{}' với cùng tham số {} -> chặn và buộc trả lời.", toolName, argsJson);
+                                if (meterRegistry != null) {
+                                    meterRegistry.counter("ai.agent.repeated_tool_calls", "tool", toolName).increment();
+                                }
+                                toolObservation.lowCardinalityKeyValue("ai.tool.status", "REPEAT_BLOCKED");
+                                functionResponseParts.add(Map.of("functionResponse", Map.of(
+                                        "name", toolName,
+                                        "response", Map.of(
+                                                "status", "REJECTED",
+                                                "reason", "Công cụ này đã được gọi với đúng tham số này trong lượt hiện tại. Hãy trả lời người dùng bằng kết quả đã có, không gọi lại."
+                                        )
+                                )));
+                                continue;
+                            }
 
                             if (GeminiToolDeclarationFactory.TOOL_TRIGGER_PLAYER_ACTION.equals(toolName)
                                     || GeminiToolDeclarationFactory.TOOL_PROPOSE_AI_PLAYLIST.equals(toolName)) {
                                 hasSideEffectToolExecuted = true;
                             }
-
                             if (GeminiToolDeclarationFactory.TOOL_GET_USER_RECOMMENDATIONS.equals(toolName)) {
                                 usedPersonalTool = true;
                             }
-
                             if (GeminiToolDeclarationFactory.TOOL_GET_TOP_TRENDING.equals(toolName)) {
                                 usedTrendingSongsTool = true;
                             }
@@ -569,31 +605,46 @@ public class AiAgentOrchestrator {
                             }
                             if (execResult.playlistProposal() != null) {
                                 resolvedPlaylistProposal = execResult.playlistProposal();
+                                // Lưu thẳng chỉ khi CÂU CỦA NGƯỜI DÙNG đã yêu cầu rõ, không tin vào quyết định của model
+                                resolvedPlaylistProposal.setAutoSave(
+                                        PlaylistSaveIntentDetector.isExplicitSaveRequest(userRawPrompt));
                             }
+                            int newSongs = 0;
                             if (execResult.newSuggestedSongs() != null) {
                                 for (SongCardDto sc : execResult.newSuggestedSongs()) {
                                     if (suggestedSongsList.stream().noneMatch(x -> x.getId().equals(sc.getId()))) {
                                         suggestedSongsList.add(sc);
+                                        newSongs++;
                                     }
                                 }
                             }
 
-                            // Đóng gói Function Response
-                            Map<String, Object> frWrapper = Map.of(
+                            Map<String, Object> payload = execResult.responsePayload();
+                            String toolStatus = payload.containsKey("error") ? "ERROR"
+                                    : String.valueOf(payload.getOrDefault("status", "OK"));
+                            toolObservation.lowCardinalityKeyValue("ai.tool.status", toolStatus);
+                            toolObservation.highCardinalityKeyValue("ai.tool.result.songs", String.valueOf(newSongs));
+
+                            functionResponseParts.add(Map.of(
                                     "functionResponse", Map.of(
                                             "name", toolName,
-                                            "response", execResult.responsePayload()
+                                            "response", payload
                                     )
-                            );
-                            functionResponseParts.add(frWrapper);
+                            ));
+                        } finally {
+                            toolObservation.stop();
                         }
-
-                        // Thêm turn kết quả tool vào contents cho iteration sau
-                        Map<String, Object> functionTurnBlock = new LinkedHashMap<>();
-                        functionTurnBlock.put("role", "user");
-                        functionTurnBlock.put("parts", functionResponseParts);
-                        contents.add(functionTurnBlock);
                     }
+
+                    // Thêm turn kết quả tool vào contents cho iteration sau
+                    Map<String, Object> functionTurnBlock = new LinkedHashMap<>();
+                    functionTurnBlock.put("role", "user");
+                    functionTurnBlock.put("parts", functionResponseParts);
+                    contents.add(functionTurnBlock);
+                }
+
+                if (stopReason == null) {
+                    stopReason = AgentStopReason.MAX_ITERATIONS;
                 }
 
                 // Ghi nhận Breaker onSuccess nếu đang giữ permit
@@ -602,13 +653,34 @@ public class AiAgentOrchestrator {
                     resultRecorded.set(true);
                 }
 
+                boolean hasStructuredResult = !suggestedSongsList.isEmpty() || resolvedPlayerAction != null || resolvedPlaylistProposal != null;
+                if (fullTextBuilder.toString().isBlank()) {
+                    if (!hasStructuredResult) {
+                        // Không có chữ, không có kết quả: báo lỗi rõ ràng thay vì COMPLETE rỗng
+                        String errorCode = stopReason == AgentStopReason.SAFETY_BLOCKED ? "AI_SAFETY_BLOCKED" : "AI_EMPTY_RESPONSE";
+                        log.warn("[Agent Orchestrator] Lượt kết thúc không có nội dung: stopReason={}", stopReason);
+                        sendErrorPacket(emitter, errorCode);
+                        if (onCompleteCallback != null) {
+                            AgentTurnResult failed = new AgentTurnResult("", totalTokens, MessageStatus.FAILED, Collections.emptyList(),
+                                    null, null, errorCode, usedPersonalTool, usedTrendingSongsTool, wasFallbackTriggered,
+                                    degradedByBreaker, currentTargetModel, stopReason);
+                            onCompleteCallback.accept(failed);
+                        }
+                        return;
+                    }
+                    // Có bài hát / hành động nhưng model không viết gì: thêm một câu mặc định
+                    sendTextDelta(emitter, EMPTY_TEXT_WITH_RESULTS);
+                    fullTextBuilder.append(EMPTY_TEXT_WITH_RESULTS);
+                }
+
                 // 5. Kết thúc lượt: Gửi gói tin hoàn tất (Complete Packet)
                 if (!isFinished.get()) {
                     Map<String, Object> completePacket = new LinkedHashMap<>();
                     completePacket.put("delta", "");
                     completePacket.put("done", true);
                     completePacket.put("status", "COMPLETE");
-                    completePacket.put("totalTokens", totalTokensHolder.get());
+                    completePacket.put("totalTokens", totalTokens);
+                    completePacket.put("stopReason", stopReason.name());
                     completePacket.put("suggestedSongs", suggestedSongsList);
                     completePacket.put("playerAction", resolvedPlayerAction);
                     completePacket.put("playlistProposal", resolvedPlaylistProposal);
@@ -617,13 +689,13 @@ public class AiAgentOrchestrator {
                     emitter.send(SseEmitter.event().data(completeJson));
                     emitter.complete();
 
-                    log.info("[Agent Orchestrator] Hoàn tất lượt Agent: model={}, tokens={}, songs={}",
-                            currentTargetModel, totalTokensHolder.get(), suggestedSongsList.size());
+                    log.info("[Agent Orchestrator] Hoàn tất lượt Agent: model={}, tokens={}, songs={}, stopReason={}",
+                            currentTargetModel, totalTokens, suggestedSongsList.size(), stopReason);
 
                     if (onCompleteCallback != null) {
                         onCompleteCallback.accept(AgentTurnResult.success(
                                 fullTextBuilder.toString(),
-                                totalTokensHolder.get(),
+                                totalTokens,
                                 suggestedSongsList,
                                 resolvedPlayerAction,
                                 resolvedPlaylistProposal,
@@ -632,19 +704,24 @@ public class AiAgentOrchestrator {
                                 usedTrendingSongsTool,
                                 wasFallbackTriggered,
                                 degradedByBreaker
-                        ));
+                        ).withStopReason(stopReason));
                     }
                 }
 
             } catch (Exception e) {
                 log.error("[Agent Orchestrator] Lỗi trong vòng lặp Agent: {}", e.getMessage(), e);
+                turnObservation.error(e);
 
                 if (isClientAbort(e)) {
+                    stopReason = AgentStopReason.CLIENT_ABORT;
                     if (permitAcquired && !resultRecorded.get()) {
                         circuitBreaker.releasePermission();
                         resultRecorded.set(true);
                     }
                 } else {
+                    stopReason = hasCause(e, FirstTokenTimeoutException.class)
+                            ? AgentStopReason.FIRST_TOKEN_TIMEOUT
+                            : AgentStopReason.UPSTREAM_ERROR;
                     if (permitAcquired && !resultRecorded.get()) {
                         UpstreamAiException upstreamEx = (e instanceof UpstreamAiException u)
                                 ? u
@@ -659,7 +736,7 @@ public class AiAgentOrchestrator {
                 if (onCompleteCallback != null) {
                     onCompleteCallback.accept(new AgentTurnResult(
                             fullTextBuilder.toString(),
-                            totalTokensHolder.get(),
+                            totalTokens,
                             (fullTextBuilder.length() > 0) ? MessageStatus.INTERRUPTED : MessageStatus.FAILED,
                             suggestedSongsList,
                             resolvedPlayerAction,
@@ -669,7 +746,8 @@ public class AiAgentOrchestrator {
                             usedTrendingSongsTool,
                             wasFallbackTriggered,
                             degradedByBreaker,
-                            currentTargetModel
+                            currentTargetModel,
+                            stopReason
                     ));
                 }
             } finally {
@@ -684,42 +762,290 @@ public class AiAgentOrchestrator {
                 if (acquired) {
                     aiStreamingSemaphore.release();
                 }
+                String reasonTag = stopReason != null ? stopReason.name() : "UNKNOWN";
+                if (meterRegistry != null) {
+                    meterRegistry.counter("ai.agent.stop", "reason", reasonTag).increment();
+                }
+                turnObservation.lowCardinalityKeyValue("ai.stop_reason", reasonTag);
+                turnObservation.lowCardinalityKeyValue("gen_ai.request.model", currentTargetModel);
+                turnObservation.highCardinalityKeyValue("gen_ai.usage.total_tokens", String.valueOf(totalTokens));
+                turnScope.close();
+                turnObservation.stop();
             }
         });
     }
 
-    private String callWithWatchdog(String endpoint, String requestJson, long timeoutMs) throws Exception {
-        if (geminiRestClient == null) {
-            return null;
+    /**
+     * Trạng thái của một lần gọi streamGenerateContent.
+     */
+    private static final class LlmStream {
+        final List<Map<String, Object>> modelParts = new ArrayList<>();
+        final List<JsonNode> functionCalls = new ArrayList<>();
+        final StringBuilder text = new StringBuilder();
+        final CompletableFuture<Void> firstChunk = new CompletableFuture<>();
+        final AtomicBoolean abandoned = new AtomicBoolean(false);
+        final boolean prefixSeparator;
+        volatile InputStream body;
+        volatile boolean emittedText;
+        int totalTokens;
+        String promptBlockReason;
+        String finishReason;
+
+        LlmStream(boolean prefixSeparator) {
+            this.prefixSeparator = prefixSeparator;
         }
 
-        CompletableFuture<String> future = CompletableFuture.supplyAsync(() ->
-                geminiRestClient.post()
-                        .uri(endpoint)
-                        .header("x-goog-api-key", apiKey)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .body(requestJson)
-                        .retrieve()
-                        .body(String.class),
-                aiStreamingExecutor
-        );
-
-        try {
-            return future.get(timeoutMs, TimeUnit.MILLISECONDS);
-        } catch (TimeoutException te) {
-            future.cancel(true);
-            throw new FirstTokenTimeoutException("Watchdog timeout sau " + timeoutMs + "ms không nhận được phản hồi", te);
-        } catch (ExecutionException ee) {
-            Throwable cause = ee.getCause();
-            if (cause instanceof Exception ex) {
-                throw ex;
+        void abandon() {
+            abandoned.set(true);
+            InputStream in = body;
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {}
             }
-            throw new RuntimeException(cause);
         }
+    }
+
+    /** Client đã đóng kết nối SSE: dừng đọc Gemini để không tốn thêm token. */
+    static final class ClientDisconnectedException extends RuntimeException {
+        ClientDisconnectedException(Throwable cause) {
+            super("Client đã ngắt kết nối SSE", cause);
+        }
+    }
+
+    /** Luồng đọc đã bị bỏ (watchdog timeout / fallback): không được đẩy thêm chữ xuống client. */
+    private static final class StreamAbandonedException extends RuntimeException {
+        StreamAbandonedException() {
+            super("Luồng Gemini đã bị bỏ", null, false, false);
+        }
+    }
+
+    /**
+     * Gọi Gemini streamGenerateContent (SSE). Chữ được đẩy xuống client ngay khi nhận.
+     * Watchdog: nếu chưa có chunk đầu tiên sau firstTokenTimeoutMs thì bỏ luồng và ném FirstTokenTimeoutException.
+     */
+    private void streamLlmCall(String targetModel, String requestJson, LlmStream llm, SseEmitter emitter,
+                               Observation parent, int iteration) throws Exception {
+        Observation observation = Observation.createNotStarted("ai.llm.call", observationRegistry)
+                .parentObservation(parent)
+                .contextualName("chat " + targetModel)
+                .lowCardinalityKeyValue("gen_ai.system", "gemini")
+                .lowCardinalityKeyValue("gen_ai.operation.name", "chat")
+                .lowCardinalityKeyValue("gen_ai.request.model", targetModel)
+                .lowCardinalityKeyValue("ai.iteration", String.valueOf(iteration))
+                .start();
+        long startNs = System.nanoTime();
+        try {
+            if (geminiStreamRestClient == null) {
+                return;
+            }
+            String endpoint = "/models/" + targetModel + ":streamGenerateContent?alt=sse";
+            CompletableFuture<Void> call = CompletableFuture.runAsync(
+                    () -> doStream(endpoint, requestJson, llm, emitter), aiStreamingExecutor);
+
+            long timeoutMs = routerProperties.getFirstTokenTimeoutMs();
+            try {
+                CompletableFuture.anyOf(llm.firstChunk, call).get(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException te) {
+                llm.abandon();
+                call.cancel(true);
+                throw new FirstTokenTimeoutException("Watchdog timeout sau " + timeoutMs + "ms không nhận được chunk đầu tiên", te);
+            } catch (ExecutionException ee) {
+                llm.abandon();
+                throw unwrap(ee);
+            }
+
+            if (meterRegistry != null && llm.firstChunk.isDone()) {
+                meterRegistry.timer("ai.latency.ttft", "model", targetModel)
+                        .record(System.nanoTime() - startNs, TimeUnit.NANOSECONDS);
+            }
+
+            try {
+                call.get();
+            } catch (ExecutionException ee) {
+                llm.abandon();
+                throw unwrap(ee);
+            } catch (InterruptedException ie) {
+                llm.abandon();
+                Thread.currentThread().interrupt();
+                throw ie;
+            }
+
+            observation.highCardinalityKeyValue("gen_ai.usage.total_tokens", String.valueOf(llm.totalTokens));
+            observation.highCardinalityKeyValue("gen_ai.response.finish_reasons", String.valueOf(llm.finishReason));
+            observation.highCardinalityKeyValue("ai.function_calls", String.valueOf(llm.functionCalls.size()));
+            if (meterRegistry != null) {
+                meterRegistry.timer("ai.latency.llm_call", "model", targetModel)
+                        .record(System.nanoTime() - startNs, TimeUnit.NANOSECONDS);
+            }
+        } catch (Exception e) {
+            observation.error(e);
+            throw e;
+        } finally {
+            observation.stop();
+        }
+    }
+
+    private void doStream(String endpoint, String requestJson, LlmStream llm, SseEmitter emitter) {
+        geminiStreamRestClient.post()
+                .uri(endpoint)
+                .header("x-goog-api-key", apiKey)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(requestJson)
+                .exchange((request, response) -> {
+                    HttpStatusCode status = response.getStatusCode();
+                    if (status.isError()) {
+                        byte[] errorBody = response.getBody().readAllBytes();
+                        String statusText = response.getStatusText();
+                        if (status.is4xxClientError()) {
+                            throw HttpClientErrorException.create(status, statusText, response.getHeaders(), errorBody, StandardCharsets.UTF_8);
+                        }
+                        throw HttpServerErrorException.create(status, statusText, response.getHeaders(), errorBody, StandardCharsets.UTF_8);
+                    }
+                    InputStream in = response.getBody();
+                    llm.body = in;
+                    try {
+                        GeminiSseParser.parse(in, objectMapper, chunk -> onStreamChunk(chunk, llm, emitter));
+                    } catch (IOException ioe) {
+                        if (llm.abandoned.get()) {
+                            throw new StreamAbandonedException();
+                        }
+                        throw ioe;
+                    }
+                    return null;
+                }, true);
+    }
+
+    private void onStreamChunk(JsonNode chunk, LlmStream llm, SseEmitter emitter) {
+        if (llm.abandoned.get()) {
+            throw new StreamAbandonedException();
+        }
+        llm.firstChunk.complete(null);
+
+        JsonNode promptFeedback = chunk.path("promptFeedback");
+        if (promptFeedback.has("blockReason")) {
+            llm.promptBlockReason = promptFeedback.path("blockReason").asText();
+        }
+
+        JsonNode usage = chunk.path("usageMetadata");
+        if (usage.has("totalTokenCount")) {
+            // Trong một luồng, usageMetadata là số cộng dồn: lấy giá trị mới nhất
+            llm.totalTokens = usage.path("totalTokenCount").asInt();
+        }
+
+        JsonNode candidates = chunk.path("candidates");
+        if (!candidates.isArray() || candidates.isEmpty()) {
+            return;
+        }
+        JsonNode candidate = candidates.get(0);
+        if (candidate.hasNonNull("finishReason")) {
+            llm.finishReason = candidate.path("finishReason").asText();
+        }
+
+        JsonNode parts = candidate.path("content").path("parts");
+        if (!parts.isArray()) {
+            return;
+        }
+        for (JsonNode part : parts) {
+            llm.modelParts.add(objectMapper.convertValue(part, MAP_TYPE));
+            if (part.has("functionCall")) {
+                llm.functionCalls.add(part.get("functionCall"));
+            } else if (part.has("text") && !part.path("thought").asBoolean(false)) {
+                String delta = part.get("text").asText("");
+                if (delta.isEmpty()) {
+                    continue;
+                }
+                if (llm.prefixSeparator && llm.text.isEmpty()) {
+                    delta = "\n\n" + delta;
+                }
+                llm.text.append(delta);
+                sendTextDelta(emitter, delta);
+                llm.emittedText = true;
+            }
+        }
+    }
+
+    /**
+     * Ghi metric các tín hiệu chặn an toàn. Trả về true nếu lượt bị Gemini chặn.
+     */
+    private boolean recordSafetySignals(LlmStream llm) {
+        boolean blocked = false;
+        if (llm.promptBlockReason != null) {
+            blocked = true;
+            SafetyBlockCategory.fromPromptBlockReason(llm.promptBlockReason).ifPresent(category -> {
+                if (meterRegistry != null) {
+                    meterRegistry.counter("ai.gemini.safety.blocks", "category", category.name()).increment();
+                }
+            });
+        }
+        Optional<SafetyBlockCategory> finishCategory = SafetyBlockCategory.fromCandidateFinishReason(llm.finishReason);
+        if (finishCategory.isPresent()) {
+            blocked = true;
+            if (meterRegistry != null) {
+                meterRegistry.counter("ai.gemini.safety.blocks", "category", finishCategory.get().name()).increment();
+            }
+        }
+        return blocked;
+    }
+
+    private void countClientErrors(Exception callEx) {
+        if (meterRegistry == null) {
+            return;
+        }
+        Throwable t = callEx;
+        while (t != null) {
+            if (t instanceof HttpClientErrorException http) {
+                int code = http.getStatusCode().value();
+                if (code == 400 || code == 403) {
+                    meterRegistry.counter("ai.gemini.client.errors", "status", String.valueOf(code)).increment();
+                }
+                return;
+            }
+            t = t.getCause();
+        }
+    }
+
+    private String canonicalJson(Map<String, Object> args) {
+        try {
+            return objectMapper.writeValueAsString(new TreeMap<>(args != null ? args : Map.of()));
+        } catch (Exception e) {
+            return String.valueOf(args);
+        }
+    }
+
+    private static String truncate(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.length() <= MAX_TRACE_ATTRIBUTE_CHARS ? value : value.substring(0, MAX_TRACE_ATTRIBUTE_CHARS) + "…";
+    }
+
+    private static Exception unwrap(ExecutionException ee) {
+        Throwable cause = ee.getCause();
+        if (cause instanceof CompletionException ce && ce.getCause() != null) {
+            cause = ce.getCause();
+        }
+        if (cause instanceof Exception ex) {
+            return ex;
+        }
+        return new RuntimeException(cause);
+    }
+
+    private static boolean hasCause(Throwable t, Class<? extends Throwable> type) {
+        while (t != null) {
+            if (type.isInstance(t)) {
+                return true;
+            }
+            t = t.getCause();
+        }
+        return false;
     }
 
     private boolean isClientAbort(Throwable t) {
         while (t != null) {
+            if (t instanceof ClientDisconnectedException) {
+                return true;
+            }
             String className = t.getClass().getName();
             if (className.contains("ClientAbortException") || className.contains("AsyncRequestNotUsableException")) {
                 return true;
@@ -754,24 +1080,19 @@ public class AiAgentOrchestrator {
         };
     }
 
-    private void emitTextChunks(SseEmitter emitter, String text) {
-        if (text == null || text.isEmpty()) return;
-
+    /**
+     * Đẩy một đoạn chữ xuống client. Nếu client đã đóng kết nối thì ném ClientDisconnectedException
+     * để dừng đọc Gemini ngay (không tốn thêm token).
+     */
+    private void sendTextDelta(SseEmitter emitter, String delta) {
         try {
-            int chunkSize = 25;
-            for (int i = 0; i < text.length(); i += chunkSize) {
-                int end = Math.min(i + chunkSize, text.length());
-                String delta = text.substring(i, end);
-
-                Map<String, Object> chunkPacket = Map.of(
-                        "delta", delta,
-                        "done", false
-                );
-                emitter.send(SseEmitter.event().data(objectMapper.writeValueAsString(chunkPacket)));
-                Thread.sleep(30);
-            }
-        } catch (Exception e) {
-            log.debug("[Agent Orchestrator] Lỗi khi phát text chunks: {}", e.getMessage());
+            Map<String, Object> chunkPacket = Map.of(
+                    "delta", delta,
+                    "done", false
+            );
+            emitter.send(SseEmitter.event().data(objectMapper.writeValueAsString(chunkPacket)));
+        } catch (IOException | IllegalStateException e) {
+            throw new ClientDisconnectedException(e);
         }
     }
 

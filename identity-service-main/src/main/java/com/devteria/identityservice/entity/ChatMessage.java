@@ -1,5 +1,6 @@
 package com.devteria.identityservice.entity;
 
+import com.devteria.identityservice.enums.AgentStopReason;
 import com.devteria.identityservice.enums.MessageSender;
 import com.devteria.identityservice.enums.MessageStatus;
 import jakarta.persistence.*;
@@ -43,6 +44,11 @@ public class ChatMessage extends AbstractAuditEntity {
     @Column(name = "token_count")
     @Builder.Default
     private int tokenCount = 0;
+
+    /** Lý do vòng lặp Agent dừng (chỉ có ở tin nhắn AI đi qua LLM; Fast-Path để null). */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "stop_reason", length = 32, columnDefinition = "VARCHAR(32)")
+    private AgentStopReason stopReason;
 
     @PrePersist
     protected void onCreate() {

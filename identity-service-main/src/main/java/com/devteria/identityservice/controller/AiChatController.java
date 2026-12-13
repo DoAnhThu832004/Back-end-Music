@@ -199,10 +199,11 @@ public class AiChatController {
                                 .content(turnResult.fullText())
                                 .currentSong(currentSong)
                                 .tokenCount(turnResult.totalTokens())
+                                .stopReason(turnResult.stopReason())
                                 .build();
                         chatMessageRepository.save(aiMessage);
-                        log.info("[AI Chat] Đã lưu tin nhắn AI cho session {}: status={}, tokens={}",
-                                session.getId(), turnResult.status(), turnResult.totalTokens());
+                        log.info("[AI Chat] Đã lưu tin nhắn AI cho session {}: status={}, tokens={}, stopReason={}",
+                                session.getId(), turnResult.status(), turnResult.totalTokens(), turnResult.stopReason());
                     } catch (Exception e) {
                         log.error("[AI Chat] Lỗi khi lưu câu trả lời AI vào DB: {}", e.getMessage(), e);
                     } finally {

@@ -26,6 +26,7 @@ public class UserInteraction {
 
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "song_id")
+    @org.hibernate.annotations.NotFound(action = org.hibernate.annotations.NotFoundAction.IGNORE)
     private Song song;
 
     private Float ratingScore;

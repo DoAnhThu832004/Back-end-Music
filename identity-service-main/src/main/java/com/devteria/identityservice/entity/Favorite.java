@@ -20,6 +20,7 @@ public class Favorite {
     private User user;
     @ManyToOne
     @JoinColumn(name = "song_id")
+    @org.hibernate.annotations.NotFound(action = org.hibernate.annotations.NotFoundAction.IGNORE)
     private Song song;
     private LocalDateTime createdAt;
 

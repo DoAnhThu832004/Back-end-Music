@@ -15,4 +15,7 @@ public interface FavoriteRepository extends JpaRepository<Favorite,String> {
     List<Favorite> findByUser(User user);
     boolean existsByUserAndSong(User user, Song song);
     List<Favorite> findAllByUser(User user);
+    List<Favorite> findAllBySong(Song song);
+    int countBySong(Song song);
+    int countBySong_Id(String songId);
 }

@@ -106,6 +106,16 @@
 			<groupId>org.springframework.boot</groupId>
 			<artifactId>spring-boot-starter-actuator</artifactId>
 		</dependency>
+		<!-- Tracing cho AI Agent (ai.agent.turn > ai.llm.call / ai.tool.call): Micrometer Observation -> OpenTelemetry -> OTLP.
+		     Phiên bản do Spring Boot BOM quản lý. Bật bằng biến môi trường AI_TRACING_ENABLED=true. -->
+		<dependency>
+			<groupId>io.micrometer</groupId>
+			<artifactId>micrometer-tracing-bridge-otel</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>io.opentelemetry</groupId>
+			<artifactId>opentelemetry-exporter-otlp</artifactId>
+		</dependency>
 		<dependency>
 			<groupId>org.springframework.boot</groupId>
 			<artifactId>spring-boot-starter-aop</artifactId>

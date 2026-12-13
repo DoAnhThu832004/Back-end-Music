@@ -158,4 +158,18 @@ public class SongController {
                 .message("AI metadata enrichment completed")
                 .build();
     }
+
+    /**
+     * POST /songs/ai-suggest
+     * Gợi ý điền sẵn form "Thêm bài hát" (tên đã làm sạch, mô tả, thể loại, nghệ sĩ khớp DB) từ tên bài hoặc tên file.
+     * Chỉ gợi ý, KHÔNG lưu gì: Admin xem lại rồi mới bấm tạo bài.
+     */
+    @PreAuthorize("hasRole('ADMIN')")
+    @PostMapping("/ai-suggest")
+    public ApiResponse<com.devteria.identityservice.dto.response.SongMetadataSuggestionResponse> suggestSongMetadata(
+            @RequestBody @Valid com.devteria.identityservice.dto.request.SongMetadataSuggestRequest request) {
+        return ApiResponse.<com.devteria.identityservice.dto.response.SongMetadataSuggestionResponse>builder()
+                .result(songService.suggestNewSongMetadata(request.getInput(), request.getArtistHint()))
+                .build();
+    }
 }

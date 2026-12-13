@@ -63,12 +63,35 @@ resilience4j:
           - org.apache.catalina.connector.ClientAbortException
           - org.springframework.web.client.HttpClientErrorException$BadRequest
           - org.springframework.web.client.HttpClientErrorException$Forbidden
+      # AI Admin Co-pilot: Gemini lỗi liên tục thì ngắt 30s, admin nhận thông báo ngay thay vì chờ timeout
+      geminiAdmin:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 10
+        minimum-number-of-calls: 4
+        failure-rate-threshold: 50.0
+        wait-duration-in-open-state: 30s
+        permitted-number-of-calls-in-half-open-state: 2
+        record-exceptions:
+          - org.springframework.web.client.HttpServerErrorException
+          - org.springframework.web.client.ResourceAccessException
+          - org.springframework.web.client.HttpClientErrorException$TooManyRequests
 
 management:
   endpoints:
     web:
       exposure:
         include: health,info,prometheus,metrics
+  # Tracing AI Agent: mỗi lượt chat là một trace (ai.agent.turn) gồm các span ai.llm.call và ai.tool.call.
+  # Mặc định TẮT. Muốn xem trace: chạy Jaeger
+  #   docker run -d --name jaeger -p 16686:16686 -p 4318:4318 jaegertracing/all-in-one:latest
+  # rồi đặt AI_TRACING_ENABLED=true và mở http://localhost:16686
+  tracing:
+    enabled: ${AI_TRACING_ENABLED:false}
+    sampling:
+      probability: ${AI_TRACING_SAMPLING:1.0}
+  otlp:
+    tracing:
+      endpoint: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
   metrics:
     distribution:
       percentiles-histogram:

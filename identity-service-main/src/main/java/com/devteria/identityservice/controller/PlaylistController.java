@@ -34,6 +34,15 @@ public class PlaylistController {
                 .result(playlistService.createPlaylist(request))
                 .build();
     }
+    /** Tạo playlist kèm bài hát trong một request (dùng khi lưu playlist do AI đề xuất). */
+    @PostMapping("/with-songs")
+    public ApiResponse<PlaylistResponse> createPlaylistWithSongs(
+            @RequestBody @Valid com.devteria.identityservice.dto.request.PlaylistWithSongsRequest request) {
+        return ApiResponse.<PlaylistResponse>builder()
+                .result(playlistService.createPlaylistWithSongs(request))
+                .build();
+    }
+
     @GetMapping
     public ApiResponse<List<PlaylistResponse>> getPlaylists() {
         return ApiResponse.<List<PlaylistResponse>>builder()

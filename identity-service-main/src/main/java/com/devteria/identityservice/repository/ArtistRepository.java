@@ -14,6 +14,12 @@ import java.util.Optional;
 @Repository
 public interface ArtistRepository extends JpaRepository<Artist, String> {
     Optional<Artist> findByName(String name);
+    List<Artist> findByNameIgnoreCase(String name);
+    List<Artist> findByNameNormalized(String nameNormalized);
+    List<Artist> findByNameNormalizedContaining(String keyword);
+
+    @Query("SELECT a FROM Artist a WHERE a.nameNormalized IS NULL AND a.name IS NOT NULL")
+    List<Artist> findArtistsWithNullNormalized();
     List<Artist> findByNameContainingIgnoreCase(String keyword);
     Page<Artist> findByNameContainingIgnoreCase(String keyword, Pageable pageable);
 

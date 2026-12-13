@@ -147,7 +147,10 @@ public class GeminiToolDeclarationFactory {
 
         return Map.of(
                 "name", TOOL_PROPOSE_AI_PLAYLIST,
-                "description", "Đề xuất một danh sách phát (Playlist) mới gồm các bài hát chọn lọc để người dùng xem trước và bấm xác nhận lưu vào thư viện cá nhân.",
+                "description", "Đề xuất một danh sách phát (Playlist) mới gồm các bài hát chọn lọc từ kết quả tìm kiếm. "
+                        + "Gọi tool này MỖI KHI người dùng muốn tạo hoặc lưu playlist; hệ thống tự quyết định lưu ngay "
+                        + "(khi người dùng đã yêu cầu lưu rõ ràng) hay hiện bảng xác nhận. Chọn đúng số bài người dùng yêu cầu nếu họ có nêu. "
+                        + "Nếu người dùng còn muốn nghe ngay (vd. 'mở ... rồi lưu thành playlist'), gọi thêm trigger_player_action PLAY cho bài đầu tiên.",
                 "parameters", parameters
         );
     }

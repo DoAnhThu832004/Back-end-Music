@@ -13,6 +13,11 @@ import java.util.List;
 @Repository
 public interface GenreRepository extends JpaRepository<Genre,String> {
     Optional<Genre> findByName(String name);
+    List<Genre> findByNameIgnoreCase(String name);
+    List<Genre> findByNameNormalized(String nameNormalized);
+
+    @Query("SELECT g FROM Genre g WHERE g.nameNormalized IS NULL AND g.name IS NOT NULL")
+    List<Genre> findGenresWithNullNormalized();
     Optional<Genre> findByKeyG(String keyG);
 
     @Query("SELECT new com.devteria.identityservice.dto.response.GenrePlayCountResponse(g.id, g.name, COALESCE(SUM(s.playCount), 0)) " +

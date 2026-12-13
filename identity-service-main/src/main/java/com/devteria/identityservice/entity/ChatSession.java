@@ -4,6 +4,7 @@ import com.devteria.identityservice.enums.AiPersona;
 import jakarta.persistence.*;
 import lombok.*;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 @Entity
@@ -32,6 +33,13 @@ public class ChatSession extends AbstractAuditEntity {
     @Column(nullable = false, length = 32)
     @Builder.Default
     private AiPersona persona = AiPersona.GENZ_DJ;
+
+    /**
+     * Khóa stream có hạn: chỉ được ghi bằng native SQL trong ChatSessionRepository
+     * (insertable/updatable = false để việc lưu entity không ghi đè khóa).
+     */
+    @Column(name = "stream_lease_until", columnDefinition = "DATETIME(6)", insertable = false, updatable = false)
+    private LocalDateTime streamLeaseUntil;
 
     @OneToMany(mappedBy = "session", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<ChatMessage> messages;

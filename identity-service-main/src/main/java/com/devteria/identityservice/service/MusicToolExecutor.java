@@ -74,7 +74,8 @@ public class MusicToolExecutor {
             log.error("[Music Tool Executor] Lỗi khi thực thi tool '{}': {}", toolName, e.getMessage(), e);
             return new ToolExecutionResult(
                     toolName,
-                    Map.of("error", "Lỗi nội bộ khi thực thi công cụ: " + e.getMessage()),
+                    // Không đưa e.getMessage() (tên bảng, SQL, stacktrace...) vào ngữ cảnh của LLM
+                    Map.of("error", "Công cụ tạm thời gặp sự cố, không lấy được dữ liệu. Hãy báo người dùng thử lại sau."),
                     null, null, Collections.emptyList()
             );
         }

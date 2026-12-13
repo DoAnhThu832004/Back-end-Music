@@ -12,8 +12,15 @@ import com.devteria.identityservice.repository.ChatMessageRepository;
 import com.devteria.identityservice.repository.ChatSessionRepository;
 import com.devteria.identityservice.repository.SongRepository;
 import com.devteria.identityservice.repository.UserRepository;
+import com.devteria.identityservice.enums.AgentStopReason;
+import com.devteria.identityservice.service.AiAgentOrchestrator;
 import com.devteria.identityservice.service.AiChatGuardService;
 import com.devteria.identityservice.service.GeminiClientService;
+import com.devteria.identityservice.service.guard.AiChatGuardStore;
+import com.devteria.identityservice.service.guard.InMemoryAiChatGuardStore;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,6 +45,7 @@ import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -71,6 +79,22 @@ public class AiChatIntegrationTest {
     @MockBean
     private GeminiClientService geminiClientService;
 
+    @MockBean
+    private AiAgentOrchestrator aiAgentOrchestrator;
+
+    /**
+     * Repository đang bị mock nên dùng bản guard lưu RAM cho test này.
+     * Bản lưu DB (DatabaseAiChatGuardStore) được kiểm thử riêng trong DatabaseAiChatGuardStoreTest.
+     */
+    @TestConfiguration
+    static class InMemoryGuardConfig {
+        @Bean
+        @Primary
+        AiChatGuardStore inMemoryAiChatGuardStore() {
+            return new InMemoryAiChatGuardStore();
+        }
+    }
+
     private User testUser;
     private User otherUser;
     private ChatSession testSession;
@@ -103,6 +127,20 @@ public class AiChatIntegrationTest {
         aiChatGuardService.resetLimitsForUser(testUser.getId());
         aiChatGuardService.resetLimitsForUser(otherUser.getId());
         aiChatGuardService.releaseSessionLock(testSession.getId());
+    }
+
+    /** Giả lập một lượt Agent: gọi callback lưu DB rồi đóng emitter (giống AiAgentOrchestrator thật). */
+    private void stubAgentTurn(String text, int tokens, MessageStatus status, AgentStopReason stopReason) {
+        doAnswer(invocation -> {
+            SseEmitter emitter = invocation.getArgument(7);
+            @SuppressWarnings("unchecked")
+            Consumer<AiAgentOrchestrator.AgentTurnResult> callback = invocation.getArgument(8);
+            callback.accept(new AiAgentOrchestrator.AgentTurnResult(
+                    text, tokens, status, Collections.emptyList(), null, null, null,
+                    false, false, false, false, "gemini-test", stopReason));
+            emitter.complete();
+            return null;
+        }).when(aiAgentOrchestrator).orchestrateTurn(any(), any(), any(), any(), any(), any(), anyBoolean(), any(), any());
     }
 
     @AfterEach
@@ -141,24 +179,8 @@ public class AiChatIntegrationTest {
                 .andExpect(jsonPath("$.result.title").value("Playlist Chill Cuối Tuần"))
                 .andExpect(jsonPath("$.result.persona").value("GENZ_DJ"));
 
-        // 2. Mock Gemini Streaming thành công
-        doAnswer(invocation -> {
-            SseEmitter emitter = invocation.getArgument(2);
-            @SuppressWarnings("unchecked")
-            Consumer<GeminiClientService.StreamResult> callback = invocation.getArgument(3);
-
-            emitter.send(SseEmitter.event().data("{\"delta\":\"Nhạc chill cho bạn đây\",\"done\":false}"));
-            emitter.send(SseEmitter.event().data("{\"delta\":\"\",\"done\":true,\"status\":\"COMPLETE\",\"totalTokens\":50}"));
-            emitter.complete();
-
-            callback.accept(new GeminiClientService.StreamResult(
-                    "Nhạc chill cho bạn đây",
-                    50,
-                    MessageStatus.COMPLETE,
-                    null
-            ));
-            return null;
-        }).when(geminiClientService).streamGenerateContent(any(), any(), any(), any());
+        // 2. Mock Agent Orchestrator stream thành công
+        stubAgentTurn("Nhạc chill cho bạn đây", 50, MessageStatus.COMPLETE, AgentStopReason.FINAL_ANSWER);
 
         // 3. Gửi request stream SSE
         AiChatStreamRequest streamRequest = AiChatStreamRequest.builder()
@@ -241,12 +263,7 @@ public class AiChatIntegrationTest {
                 .message("Tin nhắn test rate limit")
                 .build();
 
-        doAnswer(invocation -> {
-            @SuppressWarnings("unchecked")
-            Consumer<GeminiClientService.StreamResult> callback = invocation.getArgument(3);
-            callback.accept(new GeminiClientService.StreamResult("OK", 5, MessageStatus.COMPLETE, null));
-            return null;
-        }).when(geminiClientService).streamGenerateContent(any(), any(), any(), any());
+        stubAgentTurn("OK", 5, MessageStatus.COMPLETE, AgentStopReason.FINAL_ANSWER);
 
         // Gửi 5 request hợp lệ (giải phóng session lock sau mỗi request)
         for (int i = 0; i < 5; i++) {
@@ -269,18 +286,8 @@ public class AiChatIntegrationTest {
     @WithMockUser(username = "testuser")
     @DisplayName("Ngắt kết nối giữa chừng: Tin nhắn USER không mất, câu trả lời dở lưu INTERRUPTED")
     void streamChat_ClientInterruption_PreservesPartialContent() throws Exception {
-        doAnswer(invocation -> {
-            @SuppressWarnings("unchecked")
-            Consumer<GeminiClientService.StreamResult> callback = invocation.getArgument(3);
-            // Giả lập client ngắt kết nối khi AI mới trả lời được một đoạn
-            callback.accept(new GeminiClientService.StreamResult(
-                    "Đoạn văn bản đang nói dở thì bị rớt mạng...",
-                    18,
-                    MessageStatus.INTERRUPTED,
-                    "Client disconnected"
-            ));
-            return null;
-        }).when(geminiClientService).streamGenerateContent(any(), any(), any(), any());
+        // Giả lập client ngắt kết nối khi AI mới trả lời được một đoạn
+        stubAgentTurn("Đoạn văn bản đang nói dở thì bị rớt mạng...", 18, MessageStatus.INTERRUPTED, AgentStopReason.CLIENT_ABORT);
 
         AiChatStreamRequest streamRequest = AiChatStreamRequest.builder()
                 .sessionId(testSession.getId())
@@ -310,6 +317,7 @@ public class AiChatIntegrationTest {
         assertThat(aiCaptured.getContent()).isEqualTo("Đoạn văn bản đang nói dở thì bị rớt mạng...");
         assertThat(aiCaptured.getStatus()).isEqualTo(MessageStatus.INTERRUPTED);
         assertThat(aiCaptured.getTokenCount()).isEqualTo(18);
+        assertThat(aiCaptured.getStopReason()).isEqualTo(AgentStopReason.CLIENT_ABORT);
 
         // Khóa phiên phải được tự động giải phóng
         assertThat(aiChatGuardService.isSessionLocked(testSession.getId())).isFalse();

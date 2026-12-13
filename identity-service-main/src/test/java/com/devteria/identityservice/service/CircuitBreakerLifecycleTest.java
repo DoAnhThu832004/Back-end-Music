@@ -114,6 +114,8 @@ class CircuitBreakerLifecycleTest {
         when(mockBodySpec.contentType(any())).thenReturn(mockBodySpec);
         when(mockBodySpec.body(anyString())).thenReturn(mockBodySpec);
         when(mockBodySpec.retrieve()).thenReturn(mockResponseSpec);
+        // Orchestrator gọi streamGenerateContent qua exchange(): phát lại các stub body(String.class) dưới dạng SSE
+        GeminiStreamTestSupport.routeExchangeThroughBodyStub(mockBodySpec, mockResponseSpec);
     }
 
     private AiAgentOrchestrator createOrchestrator(ExecutorService executor) {

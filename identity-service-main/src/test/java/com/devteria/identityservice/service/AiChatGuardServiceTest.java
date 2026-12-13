@@ -2,14 +2,49 @@ package com.devteria.identityservice.service;
 
 import com.devteria.identityservice.exception.AppException;
 import com.devteria.identityservice.exception.ErrorCode;
+import com.devteria.identityservice.service.guard.InMemoryAiChatGuardStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class AiChatGuardServiceTest {
+
+    /** Đồng hồ điều khiển được để giả lập thời gian trôi. */
+    static final class MutableClock extends Clock {
+        private Instant now;
+
+        MutableClock(Instant start) {
+            this.now = start;
+        }
+
+        void advance(Duration duration) {
+            now = now.plus(duration);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return now;
+        }
+    }
 
     private AiChatGuardService guardService;
 
@@ -89,14 +124,15 @@ class AiChatGuardServiceTest {
     @DisplayName("Ném AI_RATE_LIMIT_EXCEEDED khi vượt quá 50 tin nhắn trong ngày")
     void validateAndRecordUserRequest_ThrowsException_WhenExceedsDailyQuota() {
         String userId = "user-power";
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-13T05:00:00Z"));
+        guardService = new AiChatGuardService(new InMemoryAiChatGuardStore(), clock);
 
-        // Giả lập dùng hết 50 lượt (mỗi block 5 tin nhắn, reset window phút)
+        // Giả lập dùng hết 50 lượt: mỗi block 5 tin nhắn rồi cho thời gian trôi 61 giây (qua cửa sổ phút, vẫn trong ngày)
         for (int batch = 0; batch < 10; batch++) {
             for (int i = 0; i < 5; i++) {
                 guardService.validateAndRecordUserRequest(userId);
             }
-            // Xóa bộ nhớ phút để mô phỏng thời gian trôi qua, nhưng giữ hạn mức ngày
-            guardService.clearUserMinuteLimit(userId);
+            clock.advance(Duration.ofSeconds(61));
         }
 
         assertThat(guardService.getRemainingDailyQuota(userId)).isEqualTo(0);

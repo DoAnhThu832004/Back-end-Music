@@ -1,5 +1,6 @@
 package com.devteria.identityservice.entity;
 
+import com.devteria.identityservice.util.VietnameseStringUtils;
 import jakarta.persistence.*;
 
 import java.util.Set;
@@ -11,6 +12,8 @@ public class Genre extends AbstractAuditEntity {
     private String id;
     private String keyG;
     private String name;
+    @Column(name = "name_normalized")
+    private String nameNormalized;
     @ManyToMany(mappedBy = "genres")
     private Set<Song> songs;
     @ManyToMany(mappedBy = "artistGenre")
@@ -46,6 +49,28 @@ public class Genre extends AbstractAuditEntity {
 
     public void setName(String name) {
         this.name = name;
+    }
+
+    public String getNameNormalized() {
+        return nameNormalized;
+    }
+
+    public void setNameNormalized(String nameNormalized) {
+        this.nameNormalized = nameNormalized;
+    }
+
+    @PrePersist
+    @Override
+    protected void onPrePersist() {
+        super.onPrePersist();
+        this.nameNormalized = VietnameseStringUtils.normalizeVietnamese(this.name);
+    }
+
+    @PreUpdate
+    @Override
+    protected void onPreUpdate() {
+        super.onPreUpdate();
+        this.nameNormalized = VietnameseStringUtils.normalizeVietnamese(this.name);
     }
 
     public Set<Song> getSongs() {

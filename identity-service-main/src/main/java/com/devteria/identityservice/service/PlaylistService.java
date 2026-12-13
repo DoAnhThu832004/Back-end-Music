@@ -53,6 +53,35 @@ public class PlaylistService {
         return toPlaylistResponse(playlistRepository.save(playlist));
 
     }
+    /**
+     * Tạo playlist cho user hiện tại kèm bài hát trong MỘT transaction: không có playlist "nửa vời" khi
+     * rớt mạng giữa chừng. Bỏ ID trùng, bài không tồn tại hoặc đã bị xóa mềm; giữ thứ tự gửi lên.
+     */
+    @Transactional
+    public PlaylistResponse createPlaylistWithSongs(com.devteria.identityservice.dto.request.PlaylistWithSongsRequest request) {
+        String name = SecurityContextHolder.getContext().getAuthentication().getName();
+        User user = userRepository.findByUsername(name)
+                .orElseThrow(() -> new AppException(ErrorCode.USER_NOT_EXISTED));
+
+        List<String> uniqueIds = request.getSongIds().stream().filter(java.util.Objects::nonNull).distinct().toList();
+        Map<String, Song> found = new java.util.HashMap<>();
+        songRepository.findAllById(uniqueIds).stream()
+                .filter(song -> song.getDeletedAt() == null)
+                .forEach(song -> found.put(song.getId(), song));
+        if (found.isEmpty()) {
+            throw new AppException(ErrorCode.SONG_NOT_EXISTED);
+        }
+        java.util.Set<Song> songs = new java.util.LinkedHashSet<>();
+        uniqueIds.stream().map(found::get).filter(java.util.Objects::nonNull).forEach(songs::add);
+
+        Playlist playlist = new Playlist();
+        playlist.setTitle(request.getTitle().trim());
+        playlist.setDescription(request.getDescription());
+        playlist.setUser(user);
+        playlist.setSongPlayList(songs);
+        return toPlaylistResponse(playlistRepository.save(playlist));
+    }
+
     public List<PlaylistResponse> getPlayLists() {
         return playlistRepository.findAllAdminPlaylists().stream()
                 .map(PlaylistService::toPlaylistResponse)

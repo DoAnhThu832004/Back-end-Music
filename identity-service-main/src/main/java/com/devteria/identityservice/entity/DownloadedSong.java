@@ -14,6 +14,7 @@ public class DownloadedSong {
     private User user;
 
     @ManyToOne
+    @org.hibernate.annotations.NotFound(action = org.hibernate.annotations.NotFoundAction.IGNORE)
     private Song song;
 
     private LocalDateTime downloadedAt;
