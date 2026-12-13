@@ -37,6 +37,7 @@ import java.io.IOException;
 import java.net.MalformedURLException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -217,7 +218,7 @@ public class SongService {
                 ObjectUtils.asMap("folder", "music_app/images"));
         Map uploadAudio = cloudinary.uploader().upload(audio.getBytes(),
                 ObjectUtils.asMap(
-                        "resource_type", "video", // Cloudinary yĂªu cáº§u kiá»ƒu nĂ y cho file audio/mp3
+                        "resource_type", "video", // Cloudinary yêu cầu kiểu này cho file audio/mp3
                         "folder", "music_app/audios"
                 ));
         song.setImageUrl(uploadImage.get("secure_url").toString());
@@ -251,7 +252,7 @@ public class SongService {
                 })
                 .collect(Collectors.toList());
     }
-    // TiĂªm DownloadedSongRepository vĂ o Constructor
+    // Tiêm DownloadedSongRepository vào Constructor
     public boolean isSongDownloadedByCurrentUser(String songId) {
         User user = getCurrentUser();
         if (user == null) return false;
@@ -261,24 +262,14 @@ public class SongService {
 
         return downloadedSongRepository.existsByUserAndSong(user, song);
     }
-    // Cáº­p nháº­t hĂ m downloadSong cÅ©
+    /**
+     * Cách cũ: server đọc file từ Cloudinary rồi chuyển tiếp cho app (tốn băng thông server gấp đôi,
+     * không hỗ trợ tải tiếp từ giữa chừng). Giữ lại cho bản app cũ; bản mới dùng {@link #issueDownloadTicket}.
+     */
     @Transactional
     public ResponseEntity<Resource> downloadSong(String id) {
-        Song song = songRepository.findById(id)
-                .orElseThrow(() -> new AppException(ErrorCode.SONG_NOT_EXISTED));
-
-        User currentUser = getCurrentUser();
-        if (currentUser != null) {
-            // KIá»‚M TRA: Náº¿u chÆ°a táº£i thĂ¬ má»›i lÆ°u vĂ o DB
-            if (!downloadedSongRepository.existsByUserAndSong(currentUser, song)) {
-                DownloadedSong download = new DownloadedSong();
-                download.setUser(currentUser);
-                download.setSong(song);
-                download.setDownloadedAt(LocalDateTime.now());
-                downloadedSongRepository.save(download);
-            }
-            // Náº¿u Ä‘Ă£ táº£i rá»“i thĂ¬ bá» qua bÆ°á»›c save, chá»‰ tiáº¿n hĂ nh tráº£ vá» file nháº¡c bĂªn dÆ°á»›i
-        }
+        Song song = findDownloadableSong(id);
+        recordDownload(song);
 
         try {
             Resource resource = new UrlResource(song.getAudioUrl());
@@ -295,7 +286,78 @@ public class SongService {
         }
     }
 
-    // HĂ m láº¥y danh sĂ¡ch bĂ i hĂ¡t Ä‘Ă£ táº£i
+    /**
+     * Cấp "vé tải": ghi nhận lượt tải rồi trả link CDN để app tải THẲNG từ Cloudinary
+     * (server không phải chuyển file, CDN hỗ trợ HTTP Range nên app tải tiếp được khi rớt mạng).
+     */
+    @Transactional
+    public com.devteria.identityservice.dto.response.DownloadTicketResponse issueDownloadTicket(String id) {
+        Song song = findDownloadableSong(id);
+        if (song.getAudioUrl() == null || song.getAudioUrl().isBlank()) {
+            throw new AppException(ErrorCode.SONG_NOT_EXISTED);
+        }
+        recordDownload(song);
+        return com.devteria.identityservice.dto.response.DownloadTicketResponse.builder()
+                .songId(song.getId())
+                .url(song.getAudioUrl())
+                .fileName(song.getName() + ".mp3")
+                .mimeType("audio/mpeg")
+                .build();
+    }
+
+    /**
+     * Đối chiếu danh sách bài app đang giữ offline: bài đã bị xóa mềm / ẩn / không còn tồn tại
+     * nằm trong removedSongIds để app xóa bản tải; bài còn lại trả metadata mới nhất.
+     */
+    @Transactional(readOnly = true)
+    public com.devteria.identityservice.dto.response.OfflineSyncResponse syncOfflineSongs(List<String> songIds) {
+        List<String> requested = songIds == null ? List.of() : songIds.stream()
+                .filter(java.util.Objects::nonNull).distinct().limit(500).toList();
+        Map<String, Song> found = songRepository.findWithDetailsByIdIn(requested).stream()
+                .collect(Collectors.toMap(Song::getId, s -> s, (a, b) -> a));
+
+        List<SongResponse> available = new ArrayList<>();
+        List<String> removed = new ArrayList<>();
+        for (String songId : requested) {
+            Song song = found.get(songId);
+            if (song == null || !isDownloadable(song)) {
+                removed.add(songId);
+            } else {
+                available.add(toSongResponse(song));
+            }
+        }
+        return com.devteria.identityservice.dto.response.OfflineSyncResponse.builder()
+                .availableSongs(available)
+                .removedSongIds(removed)
+                .build();
+    }
+
+    private Song findDownloadableSong(String id) {
+        Song song = songRepository.findById(id)
+                .orElseThrow(() -> new AppException(ErrorCode.SONG_NOT_EXISTED));
+        if (!isDownloadable(song)) {
+            throw new AppException(ErrorCode.SONG_NOT_EXISTED);
+        }
+        return song;
+    }
+
+    private static boolean isDownloadable(Song song) {
+        return song.getDeletedAt() == null && song.getStatus() != Status.BLOCKED && song.getStatus() != Status.DELETED;
+    }
+
+    /** Ghi nhận user đã tải bài (mỗi cặp user-bài chỉ lưu một lần). */
+    private void recordDownload(Song song) {
+        User currentUser = getCurrentUser();
+        if (currentUser != null && !downloadedSongRepository.existsByUserAndSong(currentUser, song)) {
+            DownloadedSong download = new DownloadedSong();
+            download.setUser(currentUser);
+            download.setSong(song);
+            download.setDownloadedAt(LocalDateTime.now());
+            downloadedSongRepository.save(download);
+        }
+    }
+
+    // Hàm lấy danh sách bài hát đã tải
     public List<SongResponse> getDownloadedSongs() {
         User user = getCurrentUser();
         if (user == null) return Collections.emptyList();
@@ -344,14 +406,14 @@ public class SongService {
         response.setFavorite(false);
         response.setPlayCount(song.getPlayCount() != null ? song.getPlayCount() : 0L);
         if (song.getArtists() != null && !song.getArtists().isEmpty()) {
-            // CĂ¡ch 1: Sá»­ dá»¥ng Stream API (Hiá»‡n Ä‘áº¡i, an toĂ n)
+            // Cách 1: Sử dụng Stream API (Hiện đại, an toàn)
             Artist firstArtist = song.getArtists().stream().findFirst().orElse(null);
 
             if (firstArtist != null) {
                 response.setArtistName(firstArtist.getName());
             }
 
-            // CĂ¡ch 2 (Truyá»n thá»‘ng - DĂ¹ng Iterator):
+            // Cách 2 (Truyền thống - Dùng Iterator):
             // response.setArtistName(song.getArtists().iterator().next().getName());
         }
         if (song.getGenres() != null && !song.getGenres().isEmpty()) {

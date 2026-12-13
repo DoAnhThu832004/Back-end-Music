@@ -125,6 +125,24 @@ public class SongController {
     public ResponseEntity<org.springframework.core.io.Resource> downloadSong(@PathVariable("songId") String id) {
         return songService.downloadSong(id);
     }
+    /** Cấp link tải thẳng từ CDN và ghi nhận lượt tải (thay cho GET /{songId}/download). */
+    @PostMapping("/{songId}/download-ticket")
+    public ApiResponse<com.devteria.identityservice.dto.response.DownloadTicketResponse> issueDownloadTicket(
+            @PathVariable("songId") String id) {
+        return ApiResponse.<com.devteria.identityservice.dto.response.DownloadTicketResponse>builder()
+                .result(songService.issueDownloadTicket(id))
+                .build();
+    }
+
+    /** Đối chiếu các bài app đang lưu offline: trả bài cần xóa và metadata mới. */
+    @PostMapping("/offline/sync")
+    public ApiResponse<com.devteria.identityservice.dto.response.OfflineSyncResponse> syncOfflineSongs(
+            @RequestBody @Valid com.devteria.identityservice.dto.request.OfflineSyncRequest request) {
+        return ApiResponse.<com.devteria.identityservice.dto.response.OfflineSyncResponse>builder()
+                .result(songService.syncOfflineSongs(request.getSongIds()))
+                .build();
+    }
+
     @GetMapping("/downloaded")
     public ApiResponse<List<SongResponse>> getDownloadedSongs() {
         return ApiResponse.<List<SongResponse>>builder()
